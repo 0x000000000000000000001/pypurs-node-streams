@@ -1,4 +1,5 @@
 # pypurs: raw
+import asyncio
 import base64
 import sys
 
@@ -158,6 +159,27 @@ class _PyStream(_get_ee_cls()):
             self._buf.extend(raw)
             self.emit("readable")
 
+    def _schedule_flush(self):
+        if getattr(self, "_flush_scheduled", False):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._flush_readable()
+            return
+        self._flush_scheduled = True
+        pending = sys.modules.setdefault("_pypurs_pending_tasks", set())
+
+        async def _do_flush():
+            await asyncio.sleep(0)
+            self._flush_scheduled = False
+            if self._flowing is True:
+                self._flush_readable()
+
+        t = loop.create_task(_do_flush())
+        pending.add(t)
+        t.add_done_callback(pending.discard)
+
     def _flush_readable(self):
         if self._buf:
             raw = bytes(self._buf)
@@ -171,21 +193,26 @@ class _PyStream(_get_ee_cls()):
         super().on(event_name, cb)
         if event_name == "data":
             self._flowing = True
-            self._flush_readable()
+            if self._buf or (self.readableEnded and not self._end_emitted):
+                self._schedule_flush()
         elif event_name == "readable" and (self._buf or self.readableEnded):
             self.emit("readable")
         elif event_name == "end" and self.readableEnded and not self._buf and not self._end_emitted:
-            self._end_emitted = True
-            self.emit("end")
+            self._flowing = True
+            self._schedule_flush()
         return self
 
     def once(self, event_name, cb):
         super().once(event_name, cb)
         if event_name == "data":
             self._flowing = True
-            self._flush_readable()
+            if self._buf or (self.readableEnded and not self._end_emitted):
+                self._schedule_flush()
         elif event_name == "readable" and (self._buf or self.readableEnded):
             self.emit("readable")
+        elif event_name == "end" and self.readableEnded and not self._buf and not self._end_emitted:
+            self._flowing = True
+            self._schedule_flush()
         return self
 
     def setEncoding(self, enc):
